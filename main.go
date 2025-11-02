@@ -10,11 +10,12 @@ import (
 
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
+	"github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/sensors"
 )
 
 const (
-	Interval = 1 * time.Second
+	Interval = 600 * time.Millisecond
 
 	PortName = "/dev/ttyACM0"
 	BaudRate = 115200
@@ -22,6 +23,9 @@ const (
 	MaxRetries = 10
 	RetryDelay = 2 * time.Second
 )
+
+var lastNetIoStat *net.IOCountersStat
+var lastTime time.Time
 
 // Global port instance
 var serialPort serial.Port
@@ -82,6 +86,36 @@ func sendToSTM32(data string) {
 	log.Println("CRITICAL: Failed to send data after reconnection attempt. Continuing to monitor, but serial output may be halted.")
 }
 
+func getNetworkSpeed() (float64, float64, error) {
+	stats, err := net.IOCounters(false)
+	if err != nil {
+		return 0, 0, err
+	}
+	currentNetIoStat := stats[0]
+	currentTime := time.Now()
+
+	if lastNetIoStat == nil {
+		lastNetIoStat = &currentNetIoStat
+		lastTime = currentTime
+		return 0, 0, nil
+	}
+
+	timeDiff := currentTime.Sub(lastTime).Seconds()
+	rxDiff := float64(currentNetIoStat.BytesRecv - lastNetIoStat.BytesRecv)
+	txDiff := float64(currentNetIoStat.BytesSent - lastNetIoStat.BytesSent)
+
+	// 1 Byte/s = 8 bits/s. 1 Megabit = 1,000,000 bits.
+	// Speed in Mbps = (Bytes/sec * 8) / 1,000,000
+
+	rxSpeedMbps := (rxDiff / timeDiff) * 8 / 1000000
+	txSpeedMbps := (txDiff / timeDiff) * 8 / 1000000
+
+	lastNetIoStat = &currentNetIoStat
+	lastTime = currentTime
+
+	return rxSpeedMbps, txSpeedMbps, nil
+}
+
 func main() {
 	// --- 1. Initial Serial Port Initialization ---
 	connectSerial()
@@ -100,8 +134,8 @@ func main() {
 		fmt.Println(strings.Repeat("-", 35))
 
 		// Initialize variables
-		var cpuTemp, acpitzTemp, nvmeTemp float64
-		var cpuTempFound, acpitzTempFound, nvmeTempFound bool
+		var cpuTemp, nvmeTemp float64
+		var cpuTempFound, nvmeTempFound bool
 
 		// --- Retrieve Temperatures ---
 		temps, err := sensors.SensorsTemperatures()
@@ -116,10 +150,7 @@ func main() {
 				cpuTemp = t.Temperature
 				cpuTempFound = true
 			}
-			if !acpitzTempFound && strings.Contains(key, "acpitz") {
-				acpitzTemp = t.Temperature
-				acpitzTempFound = true
-			}
+
 			if !nvmeTempFound && strings.Contains(key, "nvme") {
 				nvmeTemp = t.Temperature
 				nvmeTempFound = true
@@ -140,6 +171,14 @@ func main() {
 			continue
 		}
 
+		netRxSpeed, netTxSpeed, err := getNetworkSpeed()
+		if err != nil {
+			log.Printf("Error getting network speed: %v", err)
+		}
+		//
+		// fmt.Printf("Net Rx Speed:     %.2f Mbps\n", netRxSpeed)
+		// fmt.Printf("Net Tx Speed:     %.2f Mbps\n", netTxSpeed)
+
 		usedGB := float64(vMem.Used) / GIGABYTE
 		availableGB := float64(vMem.Available) / GIGABYTE
 
@@ -151,14 +190,15 @@ func main() {
 		// fmt.Printf("Used RAM:         %.2f GB\n", usedGB)
 		// fmt.Printf("Available RAM:    %.2f GB\n", availableGB)
 		//
-		// --- Prepare and Send Data (6 values) ---
-		dataPacket := fmt.Sprintf("%.1f,%.1f,%.1f,%.1f,%.2f,%.2f",
+		// --- Prepare and Send Data (7 values) ---
+		dataPacket := fmt.Sprintf("%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f",
 			cpuTemp,
-			acpitzTemp,
 			nvmeTemp,
 			cpuPercent[0],
 			usedGB,
 			availableGB,
+			netRxSpeed,
+			netTxSpeed,
 		)
 
 		sendToSTM32(dataPacket)
