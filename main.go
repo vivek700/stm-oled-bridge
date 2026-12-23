@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"log"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -20,7 +22,6 @@ const (
 	PortName = "/dev/ttyACM0"
 	BaudRate = 115200
 	// Connection attempt parameters
-	MaxRetries = 10
 	RetryDelay = 2 * time.Second
 )
 
@@ -29,92 +30,6 @@ var lastTime time.Time
 
 // Global port instance
 var serialPort serial.Port
-
-func connectSerial() {
-	mode := &serial.Mode{BaudRate: BaudRate}
-	var err error
-
-	for i := 0; i < MaxRetries; i++ {
-		log.Printf("Attempting to open serial port %s (Attempt %d/%d)...", PortName, i+1, MaxRetries)
-
-		// Close any existing, failed port before trying to open a new one
-		if serialPort != nil {
-			serialPort.Close()
-			serialPort = nil // Set to nil so subsequent checks know it's not open
-		}
-
-		serialPort, err = serial.Open(PortName, mode)
-		if err == nil {
-			log.Printf("Successfully opened serial port %s at %d baud.", PortName, BaudRate)
-			return
-		}
-
-		log.Printf("Error opening port: %v. Retrying in %v...", err, RetryDelay)
-		time.Sleep(RetryDelay)
-	}
-
-	log.Fatalf("FATAL: Could not open serial port %s after %d attempts.", PortName, MaxRetries)
-}
-
-func sendToSTM32(data string) {
-
-	if serialPort == nil {
-		log.Println("Serial port is not connected. Attempting initial connection or reconnection...")
-		connectSerial()
-	}
-
-	// Add a newline to mark the end of the packet
-	fullPacket := data + "\n"
-
-	// Write loop: try sending, if it fails, attempt reconnection before giving up.
-	for attempt := 0; attempt < 2; attempt++ {
-		n, err := serialPort.Write([]byte(fullPacket))
-
-		if err == nil {
-			// Success: Break the loop and return
-			numValues := strings.Count(data, ",") + 1
-			log.Printf("Sent %d bytes (%d values) to STM32: %s", n, numValues, data)
-			return
-		}
-
-		// Failure: Log error and attempt to reconnect
-		log.Printf("Error writing to serial port: %v. Attempting to reconnect...", err)
-		connectSerial()
-	}
-
-	// If we reach here, the write failed even after a reconnection attempt.
-	log.Println("CRITICAL: Failed to send data after reconnection attempt. Continuing to monitor, but serial output may be halted.")
-}
-
-func getNetworkSpeed() (float64, float64, error) {
-	stats, err := net.IOCounters(false)
-	if err != nil {
-		return 0, 0, err
-	}
-	currentNetIoStat := stats[0]
-	currentTime := time.Now()
-
-	if lastNetIoStat == nil {
-		lastNetIoStat = &currentNetIoStat
-		lastTime = currentTime
-		return 0, 0, nil
-	}
-
-	timeDiff := currentTime.Sub(lastTime).Seconds()
-	rxDiff := float64(currentNetIoStat.BytesRecv - lastNetIoStat.BytesRecv)
-	txDiff := float64(currentNetIoStat.BytesSent - lastNetIoStat.BytesSent)
-
-	// 1 Byte/s = 8 bits/s. 1 Megabit = 1,000,000 bits.
-	// Speed in Mbps = (Bytes/sec * 8) / 1,000,000
-
-	rxSpeedMbps := (rxDiff / timeDiff) * 8 / 1000000
-	txSpeedMbps := (txDiff / timeDiff) * 8 / 1000000
-
-	lastNetIoStat = &currentNetIoStat
-	lastTime = currentTime
-
-	return rxSpeedMbps, txSpeedMbps, nil
-}
 
 func main() {
 	// --- 1. Initial Serial Port Initialization ---
@@ -131,7 +46,6 @@ func main() {
 	fmt.Println("--- System Monitoring Started ---")
 
 	for range ticker.C {
-		fmt.Println(strings.Repeat("-", 35))
 
 		// Initialize variables
 		var cpuTemp, nvmeTemp float64
@@ -139,7 +53,7 @@ func main() {
 
 		// --- Retrieve Temperatures ---
 		temps, err := sensors.SensorsTemperatures()
-		if err != nil {
+		if err != nil && len(temps) == 0 {
 			log.Printf("Error getting temperatures: %v", err)
 			continue
 		}
@@ -203,4 +117,84 @@ func main() {
 
 		sendToSTM32(dataPacket)
 	}
+}
+
+func connectSerial() {
+	if serialPort != nil {
+		serialPort.Close() // this also stops the old readKnob
+		serialPort = nil
+	}
+	log.Printf("Waiting for %s...", PortName)
+	for {
+		port, err := serial.Open(PortName, &serial.Mode{BaudRate: BaudRate})
+		if err == nil {
+			serialPort = port
+			log.Println("Connected")
+			go readKnob(port)
+			return
+		}
+		time.Sleep(RetryDelay)
+	}
+}
+
+// readKnob handles U/D/M lines from the board; exits when the port closes
+func readKnob(port serial.Port) {
+	const sink = "@DEFAULT_AUDIO_SINK@"
+	lines := bufio.NewScanner(port)
+	for lines.Scan() {
+		var args []string
+		switch strings.TrimSpace(lines.Text()) {
+		case "U":
+			args = []string{"set-volume", "-l", "1.0", sink, "1%+"}
+		case "D":
+			args = []string{"set-volume", sink, "1%-"}
+		case "M":
+			args = []string{"set-mute", sink, "toggle"}
+		default:
+			continue
+		}
+		if err := exec.Command("wpctl", args...).Run(); err != nil {
+			log.Println("wpctl:", err)
+		}
+	}
+	if err := lines.Err(); err != nil {
+		log.Println("serial read:", err)
+	}
+}
+
+func sendToSTM32(data string) {
+	if _, err := serialPort.Write([]byte(data + "\n")); err != nil {
+		log.Printf("Write failed: %v", err)
+		connectSerial() // the next tick sends fresh data
+	}
+}
+
+func getNetworkSpeed() (float64, float64, error) {
+	stats, err := net.IOCounters(false)
+	if err != nil {
+		return 0, 0, err
+	}
+	currentNetIoStat := stats[0]
+	currentTime := time.Now()
+
+	if lastNetIoStat == nil {
+		lastNetIoStat = &currentNetIoStat
+		lastTime = currentTime
+		return 0, 0, nil
+	}
+
+	timeDiff := currentTime.Sub(lastTime).Seconds()
+	rxDiff := float64(currentNetIoStat.BytesRecv - lastNetIoStat.BytesRecv)
+	txDiff := float64(currentNetIoStat.BytesSent - lastNetIoStat.BytesSent)
+
+	// 1 Byte/s = 8 bits/s. 1 Megabit = 1,000,000 bits.
+	// Speed in Mbps = (Bytes/sec * 8) / 1,000,000
+
+	rxSpeedMbps := (rxDiff / timeDiff) * 8 / 1000000
+	txSpeedMbps := (txDiff / timeDiff) * 8 / 1000000
+
+	lastNetIoStat = &currentNetIoStat
+	lastTime = currentTime
+
+	return rxSpeedMbps, txSpeedMbps, nil
 }
